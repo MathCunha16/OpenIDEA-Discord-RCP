@@ -550,11 +550,18 @@ func (s Settings) ParsedDebounce() time.Duration {
 }
 
 // ParsedIdleTimeout returns the idle duration threshold.
+// Returns 0 when IdleTimeoutMins <= 0 ("0: never"), disabling idle transitions.
 func (s Settings) ParsedIdleTimeout() time.Duration {
 	if s.IdleTimeoutMins <= 0 {
-		return 5 * time.Minute
+		return 0
 	}
 	return time.Duration(s.IdleTimeoutMins) * time.Minute
+}
+
+// IdleDetectionEnabled reports whether AFK / idle detection is effectively active.
+// Detection is disabled when DetectIdle is false or IdleTimeoutMins <= 0 ("0: never").
+func (s Settings) IdleDetectionEnabled() bool {
+	return s.DetectIdle && s.IdleTimeoutMins > 0
 }
 
 // ParsedSessionTimeout returns the duration of inactivity after which a new session is started.

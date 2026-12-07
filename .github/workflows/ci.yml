@@ -63,7 +63,7 @@ jobs:
       - name: Install openidea-plugin CLI
         run: |
           mkdir -p ~/.local/bin
-          curl -sSL "https://github.com/l0ng-ai/openidea/releases/download/v0.1.40/openidea-plugin-linux-x86_64.gz" | gzip -d > ~/.local/bin/openidea-plugin
+          curl -sSL "https://github.com/l0ng-ai/openidea/releases/download/v0.1.58/openidea-plugin-linux-x86_64.gz" | gzip -d > ~/.local/bin/openidea-plugin
           chmod +x ~/.local/bin/openidea-plugin
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 

@@ -111,7 +111,12 @@ func (s *StorageManager) GetSessionStart() int64 {
 
 // ResetSessionStart forces a new session start timestamp.
 func (s *StorageManager) ResetSessionStart() int64 {
-	now := time.Now().Unix()
+	return s.ResetSessionStartAt(time.Now())
+}
+
+// ResetSessionStartAt forces a new session start timestamp at the given time.
+func (s *StorageManager) ResetSessionStartAt(t time.Time) int64 {
+	now := t.Unix()
 	_ = s.SetString(StorageKeySessionStart, strconv.FormatInt(now, 10))
 	return now
 }
@@ -129,8 +134,12 @@ func (s *StorageManager) GetLastActivity() int64 {
 
 // RecordActivity records the current timestamp as the last activity.
 func (s *StorageManager) RecordActivity() {
-	now := time.Now().Unix()
-	_ = s.SetString(StorageKeyLastActivity, strconv.FormatInt(now, 10))
+	s.RecordActivityAt(time.Now())
+}
+
+// RecordActivityAt records the given timestamp as the last activity.
+func (s *StorageManager) RecordActivityAt(t time.Time) {
+	_ = s.SetString(StorageKeyLastActivity, strconv.FormatInt(t.Unix(), 10))
 }
 
 // IsPaused returns true if the user toggled presence off.

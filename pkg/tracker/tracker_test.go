@@ -162,3 +162,70 @@ func TestSessionTrackerSessionExpiry(t *testing.T) {
 		t.Errorf("start timestamp must reset after 48h hiatus")
 	}
 }
+
+func TestSessionTrackerZeroTimeoutDisablesIdle(t *testing.T) {
+	tr := NewSessionTracker(0, TimeModeProject)
+	if tr.IdleTimeout() != 0 {
+		t.Fatalf("expected IdleTimeout 0, got %v", tr.IdleTimeout())
+	}
+	if tr.CheckIdle(time.Now().Add(24 * time.Hour)) {
+		t.Errorf("expected CheckIdle to return false when idleTimeout is 0")
+	}
+	if tr.IsIdle() {
+		t.Errorf("expected tracker never to become idle when idleTimeout is 0")
+	}
+
+	// Disabling timeout via SetIdleTimeout(0) clears an existing idle state
+	tr2 := NewSessionTracker(5*time.Minute, TimeModeProject)
+	base := time.Unix(1_700_000_000, 0)
+	tr2.OnActivityAt("main.go", base)
+	if !tr2.CheckIdle(base.Add(6*time.Minute)) || !tr2.IsIdle() {
+		t.Fatalf("expected tracker to enter idle after 6m")
+	}
+	tr2.SetIdleTimeout(0)
+	if tr2.IsIdle() {
+		t.Errorf("expected SetIdleTimeout(0) to clear active idle state")
+	}
+	if tr2.CheckIdle(base.Add(10*time.Minute)) || tr2.IsIdle() {
+		t.Errorf("expected tracker to stay active after disabling timeout")
+	}
+}
+
+func TestSessionTrackerIncreasingTimeoutClearsIdle(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	tr := NewSessionTracker(5*time.Minute, TimeModeProject)
+	tr.OnActivityAt("main.go", base)
+
+	if !tr.CheckIdle(base.Add(6*time.Minute)) || !tr.IsIdle() {
+		t.Fatalf("expected idle at 6m with 5m timeout")
+	}
+
+	// User raises timeout to 15m while elapsed is only 6m
+	tr.SetIdleTimeout(15 * time.Minute)
+	if tr.CheckIdle(base.Add(6 * time.Minute)) {
+		t.Errorf("expected CheckIdle to return false when clearing idle")
+	}
+	if tr.IsIdle() {
+		t.Errorf("expected tracker to leave idle state when elapsed < new timeout")
+	}
+
+	// Reaching 15m transitions back to idle
+	if !tr.CheckIdle(base.Add(15*time.Minute)) || !tr.IsIdle() {
+		t.Errorf("expected tracker to enter idle at 15m")
+	}
+}
+
+func TestSessionTrackerOnActivityAtAndResetProjectAt(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	tr := NewSessionTracker(5*time.Minute, TimeModeProject)
+	tr.OnActivityAt("a.go", base)
+	if !tr.LastActivity().Equal(base) {
+		t.Errorf("expected LastActivity=%v, got %v", base, tr.LastActivity())
+	}
+
+	later := base.Add(45 * time.Minute)
+	tr.ResetProjectAt(later)
+	if tr.TimestampStart() != later.Unix() {
+		t.Errorf("expected projectStart=%d, got %d", later.Unix(), tr.TimestampStart())
+	}
+}

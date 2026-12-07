@@ -1,6 +1,6 @@
-.PHONY: all build test clean wasm package sync-version bump
+.PHONY: all build test clean wasm verify-wasm-imports package sync-version bump
 
-VERSION := 0.4.1
+VERSION := 0.5.0
 PLUGIN_NAME=cunha.discord-rpc-$(VERSION).oiplugin
 
 COMPONENTIZE_GO ?= $(shell command -v componentize-go 2>/dev/null || echo $(shell go env GOPATH)/bin/componentize-go)
@@ -33,6 +33,26 @@ test:
 wasm: sync-version
 	@mkdir -p dist
 	cd wasm/gen && PATH="$(GO_BIN_PATH):$$PATH" $(COMPONENTIZE_GO) -d ../../wit -w plugin build -o ../../dist/plugin.wasm
+	@$(MAKE) verify-wasm-imports
+
+## Guard against build-tag regressions compiling host stubs instead of real WIT imports
+verify-wasm-imports:
+	@for sym in \
+		"openidea:plugin/events@1.21.0-subscribe" \
+		"openidea:plugin/events@1.21.0-schedule" \
+		"openidea:plugin/events@1.21.0-cancel-schedule" \
+		"openidea:plugin/storage@1.21.0-get" \
+		"openidea:plugin/storage@1.21.0-set" \
+		"openidea:plugin/storage@1.21.0-delete" \
+		"openidea:plugin/ui@1.21.0-set-status-item" \
+		"openidea:plugin/ipc@1.21.0-connect" \
+		"openidea:plugin/settings@1.21.0-get"; do \
+		if ! grep -aq "$$sym" dist/plugin.wasm; then \
+			echo "ERROR: dist/plugin.wasm is missing required host import: $$sym (check //go:build wasm tags)"; \
+			exit 1; \
+		fi; \
+	done
+	@echo "Verified required OpenIDEA API 1.21 host imports in dist/plugin.wasm"
 
 ## Package the .oiplugin archive for OpenIDEA installation
 package: wasm

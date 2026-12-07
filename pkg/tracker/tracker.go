@@ -37,8 +37,9 @@ type SessionTracker struct {
 }
 
 // NewSessionTracker initializes a tracker with specified idle timeout and time mode.
+// A negative idleTimeout falls back to DefaultIdleTimeout; 0 disables idle transitions.
 func NewSessionTracker(idleTimeout time.Duration, mode TimeMode) *SessionTracker {
-	if idleTimeout <= 0 {
+	if idleTimeout < 0 {
 		idleTimeout = DefaultIdleTimeout
 	}
 
@@ -59,10 +60,15 @@ func NewSessionTracker(idleTimeout time.Duration, mode TimeMode) *SessionTracker
 // OnActivity records an incoming editor event, updating file and activity timestamps.
 // Returns true if the tracker transitioned from idle to active.
 func (t *SessionTracker) OnActivity(filePath string) bool {
+	return t.OnActivityAt(filePath, time.Now())
+}
+
+// OnActivityAt records an incoming editor event at the given timestamp.
+// Returns true if the tracker transitioned from idle to active.
+func (t *SessionTracker) OnActivityAt(filePath string, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	now := time.Now()
 	wasIdle := t.isIdle
 
 	t.lastActivity = now
@@ -76,21 +82,28 @@ func (t *SessionTracker) OnActivity(filePath string) bool {
 	return wasIdle
 }
 
-// CheckIdle evaluates whether elapsed inactivity exceeds the idle timeout.
-// Returns true if the state transitioned to idle.
+// CheckIdle evaluates whether elapsed inactivity meets or exceeds the idle timeout.
+// Returns true if the state transitioned from active to idle.
+// If idleTimeout <= 0 or elapsed time is below the threshold (e.g. after the user
+// increased idleTimeoutMins), isIdle is cleared back to false.
 func (t *SessionTracker) CheckIdle(now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.isIdle {
+	if t.idleTimeout <= 0 {
+		t.isIdle = false
 		return false
 	}
 
 	if now.Sub(t.lastActivity) >= t.idleTimeout {
+		if t.isIdle {
+			return false
+		}
 		t.isIdle = true
 		return true
 	}
 
+	t.isIdle = false
 	return false
 }
 
@@ -156,12 +169,30 @@ func (t *SessionTracker) SetTimeMode(mode TimeMode) {
 }
 
 // SetIdleTimeout updates the inactivity duration threshold.
+// Passing <= 0 disables idle transitions and clears any active idle state.
 func (t *SessionTracker) SetIdleTimeout(timeout time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if timeout > 0 {
-		t.idleTimeout = timeout
+	if timeout <= 0 {
+		t.idleTimeout = 0
+		t.isIdle = false
+		return
 	}
+	t.idleTimeout = timeout
+}
+
+// IdleTimeout returns the configured inactivity threshold (0 when disabled).
+func (t *SessionTracker) IdleTimeout() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.idleTimeout
+}
+
+// LastActivity returns the recorded timestamp of the last editor activity.
+func (t *SessionTracker) LastActivity() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastActivity
 }
 
 // SetSessionTimeout updates the session gap threshold.
@@ -175,10 +206,15 @@ func (t *SessionTracker) SetSessionTimeout(timeout time.Duration) {
 
 // ResetProject resets the project timer (e.g. when switching projects/workspaces).
 func (t *SessionTracker) ResetProject() {
+	t.ResetProjectAt(time.Now())
+}
+
+// ResetProjectAt resets the project timer using the provided timestamp.
+func (t *SessionTracker) ResetProjectAt(now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	nowSec := time.Now().Unix()
+	nowSec := now.Unix()
 	t.projectStart = nowSec
 	t.fileStart = nowSec
 }

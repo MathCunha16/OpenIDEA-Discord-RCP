@@ -1,4 +1,4 @@
-//go:build wasip2
+//go:build wasm
 
 package app
 
