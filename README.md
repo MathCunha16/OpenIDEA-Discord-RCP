@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/OpenIDEA-%5E1.4-orange" alt="OpenIDEA Engine"/>
+  <img src="https://img.shields.io/badge/OpenIDEA-%5E1.21-orange" alt="OpenIDEA Engine"/>
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License"/>
   <img src="https://img.shields.io/badge/Go-1.27-00ADD8?logo=go" alt="Go"/>
   <img src="https://img.shields.io/badge/WebAssembly-Component%20Model-654FF0?logo=webassembly" alt="WebAssembly Component Model"/>
@@ -31,7 +31,7 @@
   - **Flat**
 - **Interactive Status Bar Widget:** Real-time connection feedback with 1-click toggle directly from OpenIDEA's bottom bar (`● Discord` / `○ Discord (Paused)` / `✕ Discord (Disconnected)` / `◌ Discord (Off)`).
 - **Customizable Presence Content & Free-Form Templates:** Use free-form text templates (`{file}`, `{project}`, `{branch}`, `{language}`) for active editing and idle lines with smart punctuation cleanup, custom button links, and configurable session hiatus handling.
-- **Inactivity & AFK Detection:** Derives idle state from a persisted activity timestamp so it survives plugin restarts. OpenIDEA reclaims idle plugin instances after 5 minutes; the plugin reconnects automatically on reactivation without clearing your presence or resetting the AFK clock. See [Idle & AFK behavior](#idle--afk-behavior).
+- **Accurate Inactivity & AFK Detection (API 1.21):** Uses OpenIDEA's window-scoped one-shot timers (`events.schedule`) so active presence never drops at OpenIDEA's 5-minute reclaim boundary when AFK detection is disabled or set to *Keep Current Status*, while custom inactivity timeouts fire on the exact configured minute. Settled cursor activity (`caret-moved`, coordinates only — never file contents) keeps your status active while typing or reading inside a single file. See [Idle & AFK behavior](#idle--afk-behavior).
 - **Privacy & Security First:**
   - **Privacy Mode:** Completely obfuscates file, project, and branch names from Discord with a single toggle.
   - **Sensitive File Protection:** Automatic sanitization of `.env`, private keys, secrets, and credential files.
@@ -110,7 +110,7 @@ In compliance with OpenIDEA's extension security model, this plugin requests the
 | `project.read` | Reads the current project root path to detect project names and determine Git repository status. |
 | `editor.read` | Reads the active file path to determine file names, language icons, and editing status. |
 | `vcs.read` | Reads version control status to detect current Git branch. |
-| `events` | Subscribes to IDE lifecycle events (`editor-focused`, `file-opened`, `vcs-changed`, `settings-changed`) for reactive presence updates. |
+| `events` | Subscribes to IDE lifecycle events (`editor-focused`, `file-opened`, `file-saved`, `caret-moved`, `vcs-changed`, `settings-changed`, `project-closed`) for reactive presence updates and accurate AFK tracking (cursor coordinates only; file contents are never read). |
 | `storage` | Stores activity timestamps, the user's settings snapshot (so Privacy Mode and other choices survive a host reclaim), and the last working Discord socket. |
 | `ipc:*` | Sandboxed local socket access to connect to the Discord desktop client (`discord-ipc-N`). OpenIDEA classifies `ipc:` as High risk (it is local socket access), but **no `process:` execution capability is requested**. |
 
@@ -118,14 +118,13 @@ In compliance with OpenIDEA's extension security model, this plugin requests the
 
 ## Idle & AFK behavior
 
-OpenIDEA reclaims a plugin instance after 5 minutes with no events (its `deactivate` runs and the Discord IPC connection closes). `on-schedule:60` only activates a plugin that is already *Inactive* — the SDK states it "does not keep it alive" — so an active instance cannot rely on a periodic heartbeat.
+OpenIDEA reclaims an inactive plugin instance after 5 minutes without delivered events (`Limits::default().idle_timeout = 300s`). Starting in **v0.5.0** (OpenIDEA `0.1.58+`, Plugin API `^1.21`), the plugin uses window-scoped one-shot timers (`events.schedule` / `events.cancel-schedule`) to manage presence lifecycles accurately and responsibly:
 
-Consequences:
-
-- OpenIDEA closes the Discord IPC connection when it reclaims the instance. The plugin does **not** clear the Discord activity on deactivate and reconnects on activation (and on every subsequent event), so returning from AFK restores presence without a manual reconnect. The status bar only shows `Disconnected` when the Discord desktop client itself is unreachable.
-- The plugin derives idle state from a **persisted** last-activity timestamp rather than a background ticker, and the configured `Inactivity Timeout` is evaluated whenever the IDE delivers an event. Reactivation does not reset the AFK clock.
-- Privacy Mode and every other setting are persisted in host `storage`. On reactivation the plugin restores that snapshot without querying the host, because `activate()` has no project context and would otherwise read global defaults instead of your project-scoped choices. Until the first editor event refreshes settings with full project context, activation strictly enforces Safe Mode in memory so that stale public snapshots cannot leak presence.
-- Each project's privacy settings are strictly isolated in memory and storage. Switching between multiple open projects in the same IDE instance automatically reloads that specific project's configuration, guaranteeing that public settings in one project cannot expose private files or repositories in another.
+- **No unwanted 5-minute disconnects:** When AFK detection is disabled (`Detect Inactivity = false` or `Inactivity Timeout = 0`) or `Status When Inactive` is set to **Keep Current Status**, the plugin arms a lightweight 4-minute keepalive timer bound to the active project window so OpenIDEA keeps the IPC connection alive while you work.
+- **Exact custom AFK timeouts:** Whether your timeout is shorter than 5 minutes (e.g., 2 minutes) or longer (e.g., 15 minutes), the plugin steps cleanly within the 4-minute window and transitions to **Show Idling** or **Hide Presence** on the exact configured minute.
+- **No false AFK while editing a single file:** Settled `caret-moved` events (path and cursor coordinates only — zero file contents) refresh the activity clock (throttled to every 15 seconds while active) so typing or navigating inside one file never marks you AFK, and moving the caret recovers immediately upon return.
+- **Zero wasted resources when inactive:** Whenever presence is paused, disabled, hidden due to AFK (**Hide Presence**), or when the active project closes (`project-closed`), the plugin immediately cancels its timer (`events.cancel-schedule`), allowing OpenIDEA to reclaim the idle instance cleanly.
+- **Strict project-scoped privacy:** Timers are only scheduled from window-scoped events/commands (never from windowless `activate()`), so every timer tick carries the exact project context (`workspace_root`). Privacy Mode, sensitive-file redaction, and per-project isolation remain strictly enforced across multi-project switches and reactivations.
 
 ---
 

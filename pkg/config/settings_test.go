@@ -561,3 +561,59 @@ func TestOlderSnapshotWithoutHideSensitiveFilesDefaultsToTrue(t *testing.T) {
 		t.Error("expected HideSensitiveFiles to default to true for older snapshots missing the key")
 	}
 }
+
+func TestIdleDetectionEnabledAndZeroTimeout(t *testing.T) {
+	def := DefaultSettings()
+	if !def.IdleDetectionEnabled() {
+		t.Errorf("expected default settings to have IdleDetectionEnabled=true")
+	}
+	if def.ParsedIdleTimeout() != 5*time.Minute {
+		t.Errorf("expected default ParsedIdleTimeout 5m, got %v", def.ParsedIdleTimeout())
+	}
+
+	// idleTimeoutMins == 0 ("0: never") disables idle detection
+	zero := DefaultSettings()
+	zero.DetectIdle = true
+	zero.IdleTimeoutMins = 0
+	if zero.ParsedIdleTimeout() != 0 {
+		t.Errorf("expected ParsedIdleTimeout 0 for IdleTimeoutMins=0, got %v", zero.ParsedIdleTimeout())
+	}
+	if zero.IdleDetectionEnabled() {
+		t.Errorf("expected IdleDetectionEnabled=false when IdleTimeoutMins=0")
+	}
+
+	// Negative value also disables idle detection
+	neg := DefaultSettings()
+	neg.DetectIdle = true
+	neg.IdleTimeoutMins = -5
+	if neg.ParsedIdleTimeout() != 0 || neg.IdleDetectionEnabled() {
+		t.Errorf("expected negative IdleTimeoutMins to disable idle detection")
+	}
+
+	// DetectIdle == false disables idle detection even with positive timeout
+	off := DefaultSettings()
+	off.DetectIdle = false
+	off.IdleTimeoutMins = 10
+	if off.ParsedIdleTimeout() != 10*time.Minute {
+		t.Errorf("expected ParsedIdleTimeout 10m, got %v", off.ParsedIdleTimeout())
+	}
+	if off.IdleDetectionEnabled() {
+		t.Errorf("expected IdleDetectionEnabled=false when DetectIdle=false")
+	}
+
+	// LoadFromGetter preserves explicit 0 ("never")
+	getter := func(key string) (string, bool) {
+		switch key {
+		case "detectIdle":
+			return "true", true
+		case "idleTimeoutMins":
+			return "0", true
+		}
+		return "", false
+	}
+	loaded := LoadFromGetter(getter)
+	if loaded.IdleTimeoutMins != 0 || loaded.ParsedIdleTimeout() != 0 || loaded.IdleDetectionEnabled() {
+		t.Errorf("expected LoadFromGetter idleTimeoutMins=0 to disable idle detection, got mins=%d timeout=%v enabled=%v",
+			loaded.IdleTimeoutMins, loaded.ParsedIdleTimeout(), loaded.IdleDetectionEnabled())
+	}
+}

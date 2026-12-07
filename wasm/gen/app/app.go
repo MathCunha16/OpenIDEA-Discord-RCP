@@ -45,9 +45,20 @@ type App struct {
 	// loaded and verified in memory. Verification for project A must never
 	// authorize public presence for project B.
 	verifiedProjectRoot string
+	// activeProjectRoot is the project root currently displayed on Discord.
+	// Used by `project-closed` to clear presence and stop timers immediately.
+	activeProjectRoot string
 	// needsHostReload is set on activation: the first window-scoped event
 	// reloads settings from the host, where project overrides are visible.
 	needsHostReload bool
+	// timerArmed tracks whether TimerIDPresenceTick is currently pending in
+	// OpenIDEA's scheduler for the active window.
+	timerArmed bool
+
+	// Injectable hooks for deterministic unit testing.
+	nowFn            func() time.Time
+	scheduleFn       func(id string, afterMs uint32) error
+	cancelScheduleFn func(id string)
 }
 
 func newApp() *App {
@@ -57,12 +68,63 @@ func newApp() *App {
 	applyTemplateSettings(eng, cfg)
 
 	return &App{
-		ipc:      NewIPCClient(),
-		storage:  NewStorageManager(),
-		settings: cfg,
-		tracker:  trk,
-		engine:   eng,
-		delivery: discord.NewDeliveryCache(),
+		ipc:              NewIPCClient(),
+		storage:          NewStorageManager(),
+		settings:         cfg,
+		tracker:          trk,
+		engine:           eng,
+		delivery:         discord.NewDeliveryCache(),
+		nowFn:            time.Now,
+		scheduleFn:       hostScheduleTimer,
+		cancelScheduleFn: hostCancelScheduleTimer,
+	}
+}
+
+func (a *App) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+func (a *App) cancelPresenceTimer() {
+	if a.cancelScheduleFn != nil {
+		a.cancelScheduleFn(TimerIDPresenceTick)
+	}
+	a.timerArmed = false
+}
+
+// syncPresenceTimer arms or cancels the self-scheduled one-shot timer (API 1.21)
+// so AFK transitions fire on time and active presence survives OpenIDEA's
+// 5-minute idle reclaim window.
+//
+// Only schedule when hasWindow is true (a window-scoped event or command with a
+// project context). Per OpenIDEA API 1.21, a timer scheduled windowlessly
+// (e.g. from Activate or Scheduled) fires without a window or project root;
+// scheduling from a window event binds the timer to that window so settings
+// remain project-scoped and closing the window automatically drops the timer.
+func (a *App) syncPresenceTimer(now time.Time, hasWindow bool) {
+	isIdle := a.settings.IdleDetectionEnabled() && a.tracker.IsIdle()
+	delayMs, shouldSchedule := computeNextTimerDelay(
+		a.settings,
+		a.storage.IsPaused(),
+		isIdle,
+		a.tracker.LastActivity(),
+		now,
+	)
+	if !shouldSchedule {
+		a.cancelPresenceTimer()
+		return
+	}
+	if !hasWindow {
+		return
+	}
+	if a.scheduleFn != nil {
+		if err := a.scheduleFn(TimerIDPresenceTick, delayMs); err == nil {
+			a.timerArmed = true
+		} else {
+			a.timerArmed = false
+		}
 	}
 }
 
@@ -79,7 +141,7 @@ var setStatusItemFn = func(id string, item openidea_plugin_ui.StatusItem) {
 	if !hostAvailable {
 		return
 	}
-	openidea_plugin_ui.SetStatusItem(id, item)
+	hostSetStatusItem(id, item)
 }
 
 func computeStatusItem(enabled, paused, connected bool) (string, string, string) {
@@ -157,7 +219,11 @@ func applyTemplateSettings(eng *template.Engine, cfg config.Settings) {
 // applySettings installs cfg everywhere and forgets cached presence state.
 func (a *App) applySettings(cfg config.Settings) {
 	a.settings = cfg
-	a.tracker.SetIdleTimeout(cfg.ParsedIdleTimeout())
+	if cfg.IdleDetectionEnabled() {
+		a.tracker.SetIdleTimeout(cfg.ParsedIdleTimeout())
+	} else {
+		a.tracker.SetIdleTimeout(0)
+	}
 	a.tracker.SetSessionTimeout(cfg.ParsedSessionTimeout())
 	a.tracker.SetTimeMode(cfg.ParsedTimeMode())
 	applyTemplateSettings(a.engine, cfg)
@@ -279,12 +345,17 @@ func (a *App) ReloadSettings(hasSettingsChanged bool, ctx *openidea_plugin_invoc
 
 // Activate handles OpenIDEA plugin activation, subscribing to IDE events and loading state.
 func (a *App) Activate(_ctx openidea_plugin_types.Context) witTypes.Result[witTypes.Unit, openidea_plugin_types.Error] {
-	// Subscribe to all editor and lifecycle events required for presence
-	_ = openidea_plugin_events.Subscribe("editor-focused")
-	_ = openidea_plugin_events.Subscribe("file-opened")
-	_ = openidea_plugin_events.Subscribe("file-saved")
-	_ = openidea_plugin_events.Subscribe("vcs-changed")
-	_ = openidea_plugin_events.Subscribe("settings-changed")
+	// Subscribe to all editor and lifecycle events required for presence.
+	// `caret-moved` (API 1.15) reports only cursor coordinates (never file contents)
+	// so typing or reading inside a single file prevents false AFK transitions.
+	// `project-closed` (API 1.18) clears presence and cancels timers immediately.
+	hostSubscribeEvent("editor-focused")
+	hostSubscribeEvent("file-opened")
+	hostSubscribeEvent("file-saved")
+	hostSubscribeEvent("caret-moved")
+	hostSubscribeEvent("vcs-changed")
+	hostSubscribeEvent("settings-changed")
+	hostSubscribeEvent("project-closed")
 
 	// Restore persisted settings only. The host is deliberately NOT consulted
 	// here: activate() has no workspace_root, so it would return global
@@ -292,24 +363,27 @@ func (a *App) Activate(_ctx openidea_plugin_types.Context) witTypes.Result[witTy
 	projectRoot := a.detectProjectRoot()
 	a.RestoreSettings(projectRoot)
 	a.needsHostReload = true
+	a.timerArmed = false
 
 	// Restore session state from persistent storage using the dynamic session gap.
 	// Reactivation after an idle reclaim must not reset the AFK clock, but hiatus
 	// exceeding session timeout (e.g. 30m or PC reboot) initializes a fresh session.
 	gap := int64(a.settings.ParsedSessionTimeout().Seconds())
-	if a.settings.ResetOpenTimeOnReturn {
+	if a.settings.ResetOpenTimeOnReturn && a.settings.IdleDetectionEnabled() {
 		gap = int64(a.settings.ParsedIdleTimeout().Seconds())
 	}
 	start := a.storage.GetSessionStartWithGap(gap)
 	a.tracker.SetProjectStart(start)
 	a.tracker.SetLastActivity(a.storage.GetLastActivity())
-	if a.settings.DetectIdle {
-		a.tracker.CheckIdle(time.Now())
+	if a.settings.IdleDetectionEnabled() {
+		a.tracker.CheckIdle(a.now())
+	} else {
+		a.tracker.SetIdle(false)
 	}
 
-	// Reconnect immediately on activation. The host reclaims idle instances
-	// after 5 minutes and Deactivate closes the socket; without this the user
-	// returns from AFK to a "Disconnected" status until a manual command.
+	// Reconnect immediately on activation. If the host previously reclaimed an
+	// inactive instance, Deactivate closed the socket; reconnecting here restores
+	// presence without requiring a manual command.
 	if a.settings.Enabled && !a.storage.IsPaused() {
 		if err := a.EnsureConnection(); err != nil {
 			// The next event retries via UpdatePresence; log so the failure is
@@ -325,14 +399,15 @@ func (a *App) Activate(_ctx openidea_plugin_types.Context) witTypes.Result[witTy
 }
 
 // Deactivate cleans up open sockets when the plugin is unloaded or reclaimed.
-// It deliberately does NOT clear the Discord activity: the host reclaims idle
-// instances after 5 minutes, and wiping the presence there makes the user look
-// disconnected until a manual reconnect. Discord itself drops the activity when
-// the IPC socket closes, and Activate/Handle republish it on the next event.
+// It deliberately does NOT clear the Discord activity: if the host reclaims an
+// instance, wiping the presence there would make the user look disconnected.
+// Discord itself drops the activity when the IPC socket closes, and Activate/Handle
+// republish it on the next event.
 func (a *App) Deactivate() {
 	a.ipc.Close()
 	a.delivery.Invalidate()
 	a.presenceCleared = false
+	a.timerArmed = false
 }
 
 // Run executes plugin commands triggered via Command Palette or Status Bar.
@@ -349,6 +424,7 @@ func (a *App) Run(id string, ctx *openidea_plugin_invocation.Invocation, _arg wi
 		paused := !a.storage.IsPaused()
 		a.storage.SetPaused(paused)
 		if paused {
+			a.cancelPresenceTimer()
 			_ = a.ClearPresence()
 			a.delivery.Invalidate()
 			a.updateStatusUI()
@@ -356,10 +432,12 @@ func (a *App) Run(id string, ctx *openidea_plugin_invocation.Invocation, _arg wi
 		}
 		err := a.EnsureConnection()
 		if err != nil {
+			a.syncPresenceTimer(a.now(), projectRoot != "")
 			a.updateStatusUI()
 			return witTypes.Err[witTypes.Option[string], openidea_plugin_types.Error](ConvertError(err))
 		}
 		_ = a.UpdatePresence("")
+		a.syncPresenceTimer(a.now(), projectRoot != "")
 		a.updateStatusUI()
 		return witTypes.Ok[witTypes.Option[string], openidea_plugin_types.Error](witTypes.Some("Discord Rich Presence resumed."))
 
@@ -369,12 +447,15 @@ func (a *App) Run(id string, ctx *openidea_plugin_invocation.Invocation, _arg wi
 		err := a.EnsureConnection()
 		a.updateStatusUI()
 		if err != nil {
+			a.syncPresenceTimer(a.now(), projectRoot != "")
 			return witTypes.Err[witTypes.Option[string], openidea_plugin_types.Error](ConvertError(err))
 		}
 		if a.storage.IsPaused() {
+			a.cancelPresenceTimer()
 			return witTypes.Ok[witTypes.Option[string], openidea_plugin_types.Error](witTypes.Some("Connected to Discord IPC (Presence remains paused)."))
 		}
 		_ = a.UpdatePresence("")
+		a.syncPresenceTimer(a.now(), projectRoot != "")
 		return witTypes.Ok[witTypes.Option[string], openidea_plugin_types.Error](witTypes.Some("Connected to Discord IPC successfully."))
 
 	case CommandInstallHelp:
@@ -385,18 +466,80 @@ func (a *App) Run(id string, ctx *openidea_plugin_invocation.Invocation, _arg wi
 	}
 }
 
+// handleProjectClosed clears Discord presence and stops pending timers when
+// the project currently being displayed closes. Returns true if the closed
+// project owned the active presence.
+func (a *App) handleProjectClosed(closedRoot string, clearFn func() error) bool {
+	if closedRoot == "" {
+		return false
+	}
+	if a.verifiedProjectRoot == closedRoot {
+		a.verifiedProjectRoot = ""
+	}
+	if a.activeProjectRoot != closedRoot {
+		return false
+	}
+	a.activeProjectRoot = ""
+	a.cancelPresenceTimer()
+	if clearFn != nil {
+		_ = clearFn()
+	}
+	a.delivery.Invalidate()
+	a.updateStatusUI()
+	return true
+}
+
 // Handle processes incoming IDE events.
 func (a *App) Handle(events []openidea_plugin_events.Event, ctx *openidea_plugin_invocation.Invocation) {
+	projectRoot := getProjectRoot(ctx)
+	a.handleEventBatch(
+		events,
+		projectRoot,
+		func(hasSettingsChanged bool) { a.ReloadSettings(hasSettingsChanged, ctx) },
+		func(eventFile string) error { return a.UpdatePresence(eventFile) },
+		func() error { return a.ClearPresence() },
+		func() bool { return a.ipc.IsConnected() },
+	)
+}
+
+func (a *App) handleEventBatch(
+	events []openidea_plugin_events.Event,
+	projectRoot string,
+	reloadFn func(hasSettingsChanged bool),
+	updateFn func(eventFile string) error,
+	clearFn func() error,
+	isConnectedFn func() bool,
+) {
 	// Always process settings changes even if paused, so in-memory settings
 	// and UI status bar items remain in sync. Deduplicate per batch.
 	hasSettingsChanged := false
 	hasActivity := false
+	hasTimerTick := false
+	hasCaretSettled := false
+	caretFile := ""
+	var closedProjects []string
+
 	for _, ev := range events {
 		switch ev.Tag() {
 		case openidea_plugin_events.Event_Other:
 			ext := ev.Other()
-			if ext.Kind == "settings-changed" {
+			switch ext.Kind {
+			case "settings-changed":
 				hasSettingsChanged = true
+			case "timer":
+				if id, ok := parseJSONStringPayload(ext.Data); ok && id == TimerIDPresenceTick {
+					hasTimerTick = true
+					a.timerArmed = false
+				}
+			case "project-closed":
+				if closedRoot, ok := parseJSONStringPayload(ext.Data); ok && closedRoot != "" {
+					closedProjects = append(closedProjects, closedRoot)
+				}
+			case "caret-moved":
+				if caret, ok := parseCaretMoved(ext.Data); ok && caret.Settled && caret.Path != "" && !ide.IsIgnoredFile(caret.Path) {
+					hasCaretSettled = true
+					caretFile = caret.Path
+				}
 			}
 		case openidea_plugin_events.Event_EditorFocused,
 			openidea_plugin_events.Event_FileOpened,
@@ -411,31 +554,62 @@ func (a *App) Handle(events []openidea_plugin_events.Event, ctx *openidea_plugin
 	// that carries the window's project.
 	// When switching between open projects in the same instance (projectRoot != a.verifiedProjectRoot),
 	// settings must be refreshed for that specific project.
-	projectRoot := getProjectRoot(ctx)
 	if projectRoot != "" && (projectRoot != a.verifiedProjectRoot || hasSettingsChanged || a.needsHostReload) {
-		a.ReloadSettings(hasSettingsChanged, ctx)
+		if reloadFn != nil {
+			reloadFn(hasSettingsChanged)
+		}
 		a.needsHostReload = false
 	}
 
+	if len(closedProjects) > 0 {
+		closedActive := false
+		for _, closedRoot := range closedProjects {
+			if a.handleProjectClosed(closedRoot, clearFn) {
+				closedActive = true
+			}
+		}
+		if closedActive && !hasActivity && !hasSettingsChanged && !hasCaretSettled {
+			return
+		}
+	}
+
 	if a.storage.IsPaused() {
+		a.cancelPresenceTimer()
 		return
 	}
 
 	// Scheduled triggers wake inactive instances without client window or open editors.
 	// Don't attempt presence updates on a bare Scheduled pulse without editor activity.
-	if !hasActivity && !hasSettingsChanged {
+	if !hasActivity && !hasSettingsChanged && !hasTimerTick && !hasCaretSettled {
 		for _, ev := range events {
 			if ev.Tag() == openidea_plugin_events.Event_Scheduled {
 				return
 			}
 		}
+		// Ignore batches that only contained unsettled caret moves or unrecognized Other events.
+		return
 	}
 
-	now := time.Now()
+	now := a.now()
+
+	// Fast path for pure settled caret-moved batches: avoid storage writes and
+	// redundant presence work while the user is actively typing/navigating, as
+	// long as we are not recovering from idle/disconnect and the timer is armed.
+	if !hasActivity && !hasSettingsChanged && !hasTimerTick && hasCaretSettled {
+		lastAct := a.storage.GetLastActivity()
+		wasIdle := a.settings.IdleDetectionEnabled() && a.tracker.IsIdle()
+		connected := isConnectedFn != nil && isConnectedFn()
+		if !wasIdle && connected && !a.presenceCleared && a.timerArmed &&
+			now.Sub(time.Unix(lastAct, 0)) < CaretActivityThrottle {
+			return
+		}
+	}
+
 	// The event payload carries the file the user just moved to. The host's
 	// OpenEditors() snapshot can still point at the previous tab, so prefer
 	// this path over the snapshot when rendering.
 	eventFile := ""
+	recordedActivity := false
 	for _, ev := range events {
 		switch ev.Tag() {
 		case openidea_plugin_events.Event_EditorFocused:
@@ -447,6 +621,7 @@ func (a *App) Handle(events []openidea_plugin_events.Event, ctx *openidea_plugin
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
 				eventFile = filePath
 				a.recordActivity(filePath)
+				recordedActivity = true
 			}
 
 		case openidea_plugin_events.Event_FileOpened:
@@ -454,6 +629,7 @@ func (a *App) Handle(events []openidea_plugin_events.Event, ctx *openidea_plugin
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
 				eventFile = filePath
 				a.recordActivity(filePath)
+				recordedActivity = true
 			}
 
 		case openidea_plugin_events.Event_FileSaved:
@@ -464,43 +640,57 @@ func (a *App) Handle(events []openidea_plugin_events.Event, ctx *openidea_plugin
 			filePath := ev.FileSaved()
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
 				a.recordActivity(filePath)
+				recordedActivity = true
 			}
 
 		case openidea_plugin_events.Event_VcsChanged:
 			a.recordActivity("")
+			recordedActivity = true
 		}
 	}
 
-	// Idle is derived from the persisted last-activity timestamp, not from a
-	// background ticker: the host only runs the plugin while it is delivering
-	// events, and does not send Scheduled events to an active instance.
-	// Re-sync the tracker from storage so both clocks agree even for events
-	// that do not carry a file path (e.g. settings-changed).
-	if a.settings.DetectIdle {
-		a.tracker.SetLastActivity(a.storage.GetLastActivity())
-		a.tracker.CheckIdle(now)
+	if hasCaretSettled && !recordedActivity {
+		a.recordActivity(caretFile)
+		if eventFile == "" {
+			eventFile = caretFile
+		}
 	}
 
-	// Unconditionally update presence: if settings.Enabled is false, UpdatePresence
-	// will properly clear any active Discord presence.
-	_ = a.UpdatePresence(eventFile)
+	// Re-sync the tracker from storage so both clocks agree even for events
+	// that do not record activity (e.g. settings-changed or timer ticks).
+	if a.settings.IdleDetectionEnabled() {
+		a.tracker.SetLastActivity(a.storage.GetLastActivity())
+		a.tracker.CheckIdle(now)
+	} else {
+		a.tracker.SetIdle(false)
+	}
+
+	// Unconditionally update presence: if settings.Enabled is false or idle
+	// hides presence, UpdatePresence will properly clear any active Discord presence.
+	if updateFn != nil {
+		_ = updateFn(eventFile)
+	}
+
+	// Re-arm or cancel our one-shot API 1.21 timer for the active window.
+	a.syncPresenceTimer(now, projectRoot != "")
 }
 
 // recordActivity updates both in-memory and persisted activity clocks, checking
 // whether elapsed inactivity warrants resetting the session timer.
 func (a *App) recordActivity(filePath string) {
-	wasIdle := a.tracker.OnActivity(filePath)
+	now := a.now()
+	wasIdle := a.tracker.OnActivityAt(filePath, now)
 	lastAct := a.storage.GetLastActivity()
 
 	gap := a.settings.ParsedSessionTimeout()
-	if a.settings.ResetOpenTimeOnReturn && wasIdle {
-		a.tracker.ResetProject()
-		_ = a.storage.ResetSessionStart()
-	} else if lastAct > 0 && time.Since(time.Unix(lastAct, 0)) >= gap {
-		a.tracker.ResetProject()
-		_ = a.storage.ResetSessionStart()
+	if a.settings.ResetOpenTimeOnReturn && a.settings.IdleDetectionEnabled() && wasIdle {
+		a.tracker.ResetProjectAt(now)
+		_ = a.storage.ResetSessionStartAt(now)
+	} else if lastAct > 0 && now.Sub(time.Unix(lastAct, 0)) >= gap {
+		a.tracker.ResetProjectAt(now)
+		_ = a.storage.ResetSessionStartAt(now)
 	}
-	a.storage.RecordActivity()
+	a.storage.RecordActivityAt(now)
 }
 
 // EnsureConnection connects and performs handshake if disconnected.
@@ -681,8 +871,13 @@ func (a *App) UpdatePresence(eventFile string) error {
 		}
 	}
 
+	if projectRoot != "" {
+		a.activeProjectRoot = projectRoot
+	}
+
 	effSettings := a.EffectivePresenceSettings(projectRoot)
 	if !effSettings.Enabled {
+		a.cancelPresenceTimer()
 		if a.ipc.IsConnected() {
 			_ = a.ClearPresence()
 		}
@@ -691,12 +886,14 @@ func (a *App) UpdatePresence(eventFile string) error {
 		return nil
 	}
 
-	isIdle := effSettings.DetectIdle && a.tracker.IsIdle()
+	isIdle := effSettings.IdleDetectionEnabled() && a.tracker.IsIdle()
 	if isIdle && effSettings.WhileIdle == "hide_presence" {
+		a.cancelPresenceTimer()
 		if a.ipc.IsConnected() {
 			_ = a.ClearPresence()
 		}
 		a.delivery.Invalidate()
+		a.updateStatusUI()
 		return nil
 	}
 
@@ -727,7 +924,7 @@ func (a *App) buildActivity(ev *ide.EditorEvent, repoWebURL string, isIdle bool)
 
 	var timestamps *discord.Timestamps
 	startTime := a.tracker.TimestampStart()
-	if startTime > 0 && !isIdle {
+	if startTime > 0 && !showIdling {
 		timestamps = &discord.Timestamps{
 			Start: startTime,
 		}
@@ -738,7 +935,7 @@ func (a *App) buildActivity(ev *ide.EditorEvent, repoWebURL string, isIdle bool)
 	smallImgURL := rendered.SmallImageURL
 	smallImgText := rendered.SmallImageText
 
-	if ev.File != "" && !isIdle {
+	if ev.File != "" && !showIdling {
 		if effSettings.FileLargeIconRole == "application" {
 			largeImgURL = rendered.SmallImageURL
 			largeImgText = rendered.SmallImageText
