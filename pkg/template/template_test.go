@@ -1,6 +1,9 @@
 package template
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -272,5 +275,102 @@ func TestFormatTemplatePlaceholders(t *testing.T) {
 	resLong := eng.formatTemplate(longTpl, ctxNoBranch)
 	if len(resLong) != 128 {
 		t.Errorf("expected 128 chars, got %d", len(resLong))
+	}
+}
+
+func TestEngineIDELogoNewAndLegacyAcrossAllBranches(t *testing.T) {
+	styles := []struct {
+		input      string
+		wantSuffix string
+	}{
+		{"new", "/themes/material/applications/openidea_new.png"},
+		{"New", "/themes/material/applications/openidea_new.png"},
+		{"", "/themes/material/applications/openidea_new.png"},
+		{"invalid", "/themes/material/applications/openidea_new.png"},
+		{"legacy", "/themes/material/applications/openidea_legacy.png"},
+		{"  LEGACY  ", "/themes/material/applications/openidea_legacy.png"},
+	}
+
+	for _, tc := range styles {
+		t.Run("style_"+tc.input, func(t *testing.T) {
+			eng := NewEngine("material", "classic")
+			eng.SetIDELogo(tc.input)
+
+			// 1. Active file branch -> SmallImageURL uses IDE logo
+			resFile := eng.Render(&ide.EditorEvent{
+				File:     "/work/demo/main.go",
+				Language: "go",
+				Project:  "/work/demo",
+			}, false)
+			if !strings.HasSuffix(resFile.SmallImageURL, tc.wantSuffix) {
+				t.Errorf("active file SmallImageURL = %q, want suffix %q", resFile.SmallImageURL, tc.wantSuffix)
+			}
+
+			// 2. Idle branch -> both LargeImageURL and SmallImageURL use IDE logo
+			resIdle := eng.Render(&ide.EditorEvent{
+				File:    "/work/demo/main.go",
+				Project: "/work/demo",
+			}, true)
+			if !strings.HasSuffix(resIdle.LargeImageURL, tc.wantSuffix) || !strings.HasSuffix(resIdle.SmallImageURL, tc.wantSuffix) {
+				t.Errorf("idle URLs = (%q, %q), want suffix %q", resIdle.LargeImageURL, resIdle.SmallImageURL, tc.wantSuffix)
+			}
+
+			// 3. Sensitive file branch -> both LargeImageURL and SmallImageURL use IDE logo
+			resSensitive := eng.Render(&ide.EditorEvent{
+				File:      "/work/demo/.env",
+				Project:   "/work/demo",
+				Sensitive: true,
+			}, false)
+			if !strings.HasSuffix(resSensitive.LargeImageURL, tc.wantSuffix) || !strings.HasSuffix(resSensitive.SmallImageURL, tc.wantSuffix) {
+				t.Errorf("sensitive URLs = (%q, %q), want suffix %q", resSensitive.LargeImageURL, resSensitive.SmallImageURL, tc.wantSuffix)
+			}
+
+			// 4. Project-only branch -> both LargeImageURL and SmallImageURL use IDE logo
+			resProj := eng.Render(&ide.EditorEvent{
+				Project: "/work/demo",
+			}, false)
+			if !strings.HasSuffix(resProj.LargeImageURL, tc.wantSuffix) || !strings.HasSuffix(resProj.SmallImageURL, tc.wantSuffix) {
+				t.Errorf("project-only URLs = (%q, %q), want suffix %q", resProj.LargeImageURL, resProj.SmallImageURL, tc.wantSuffix)
+			}
+		})
+	}
+}
+
+func TestOpenIDEALogoAssetsExistOnDisk(t *testing.T) {
+	pngSig := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	rootNew, err := os.ReadFile(filepath.Join("..", "..", "assets", "icons", "openidea_new.png"))
+	if err != nil {
+		t.Fatalf("missing root openidea_new.png: %v", err)
+	}
+	rootCompat, err := os.ReadFile(filepath.Join("..", "..", "assets", "icons", "openidea.png"))
+	if err != nil {
+		t.Fatalf("missing root openidea.png: %v", err)
+	}
+	rootLegacy, err := os.ReadFile(filepath.Join("..", "..", "assets", "icons", "openidea_legacy.png"))
+	if err != nil {
+		t.Fatalf("missing root openidea_legacy.png: %v", err)
+	}
+	if !bytes.HasPrefix(rootNew, pngSig) || !bytes.HasPrefix(rootCompat, pngSig) || !bytes.HasPrefix(rootLegacy, pngSig) {
+		t.Fatalf("expected valid PNG signatures for openidea_new.png, openidea.png, and openidea_legacy.png")
+	}
+	if !bytes.Equal(rootNew, rootCompat) {
+		t.Fatalf("expected openidea_new.png and openidea.png to match")
+	}
+	if bytes.Equal(rootNew, rootLegacy) {
+		t.Fatalf("expected new openidea_new.png and openidea_legacy.png to be distinct images")
+	}
+
+	for theme := range SupportedThemes {
+		for _, name := range []string{"openidea.png", "openidea_new.png", "openidea_legacy.png"} {
+			p := filepath.Join("..", "..", "assets", "icons", "themes", theme, "applications", name)
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Errorf("missing theme asset %s: %v", p, err)
+				continue
+			}
+			if !bytes.HasPrefix(data, pngSig) {
+				t.Errorf("invalid PNG signature in %s", p)
+			}
+		}
 	}
 }

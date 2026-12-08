@@ -617,3 +617,75 @@ func TestIdleDetectionEnabledAndZeroTimeout(t *testing.T) {
 			loaded.IdleTimeoutMins, loaded.ParsedIdleTimeout(), loaded.IdleDetectionEnabled())
 	}
 }
+
+func TestIDELogoSettingsAndNormalization(t *testing.T) {
+	def := DefaultSettings()
+	if def.IDELogo != "new" {
+		t.Fatalf("expected default IDELogo 'new', got %q", def.IDELogo)
+	}
+
+	cases := []struct {
+		name string
+		json string
+		want string
+	}{
+		{"camelCase Legacy", `{"ideLogo":"Legacy"}`, "legacy"},
+		{"snake_case legacy", `{"ide_logo":"legacy"}`, "legacy"},
+		{"case-insensitive with whitespace", `{"ideLogo":"  LEGACY  "}`, "legacy"},
+		{"camelCase New", `{"ideLogo":"New"}`, "new"},
+		{"empty falls back to new", `{"ideLogo":""}`, "new"},
+		{"invalid falls back to new", `{"ideLogo":"retro-9000"}`, "new"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var s Settings
+			if err := json.Unmarshal([]byte(tc.json), &s); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if s.IDELogo != tc.want {
+				t.Errorf("IDELogo = %q, want %q", s.IDELogo, tc.want)
+			}
+		})
+	}
+
+	// LoadFromGetter reads ideLogo
+	loaded := LoadFromGetter(func(key string) (string, bool) {
+		if key == "ideLogo" {
+			return `"Legacy"`, true
+		}
+		return "", false
+	})
+	if loaded.IDELogo != "legacy" {
+		t.Errorf("expected LoadFromGetter ideLogo 'legacy', got %q", loaded.IDELogo)
+	}
+
+	// LoadFromGetterWithBase preserves legacy when host omits the key
+	base := DefaultSettings()
+	base.IDELogo = "legacy"
+	preserved := LoadFromGetterWithBase(func(string) (string, bool) { return "", false }, base)
+	if preserved.IDELogo != "legacy" {
+		t.Errorf("expected LoadFromGetterWithBase to preserve 'legacy', got %q", preserved.IDELogo)
+	}
+}
+
+func TestTimeoutOverflowGuards(t *testing.T) {
+	s := DefaultSettings()
+
+	// Very large value still within safe range (~190y) stays positive without overflow
+	s.SessionTimeoutMins = 99_999_999
+	if d := s.ParsedSessionTimeout(); d <= 0 || d != 99_999_999*time.Minute {
+		t.Errorf("expected 99_999_999m without overflow, got %v", d)
+	}
+
+	// Extreme value that would overflow int64 nanoseconds is clamped cleanly
+	s.SessionTimeoutMins = 999_999_999
+	if d := s.ParsedSessionTimeout(); d <= 0 || d != MaxTimeoutMins*time.Minute {
+		t.Errorf("expected SessionTimeoutMins clamped to %v, got %v", MaxTimeoutMins*time.Minute, d)
+	}
+
+	s.IdleTimeoutMins = 999_999_999
+	if d := s.ParsedIdleTimeout(); d <= 0 || d != MaxTimeoutMins*time.Minute {
+		t.Errorf("expected IdleTimeoutMins clamped to %v, got %v", MaxTimeoutMins*time.Minute, d)
+	}
+}

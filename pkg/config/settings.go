@@ -13,17 +13,23 @@ import (
 // Default settings values.
 const (
 	DefaultApplicationID  = "1569761142878896160"
+	DefaultIDELogo        = "new"
 	DefaultAppTheme       = "material"
 	DefaultLangTheme      = "classic"
 	DefaultDebounceMs     = 1500
 	DefaultIdleMinutes    = 5
 	DefaultSessionGapMins = 30
+
+	// MaxTimeoutMins caps minute-based timeouts so multiplying by time.Minute
+	// can never overflow int64 nanoseconds (~190 years; well below math.MaxInt64).
+	MaxTimeoutMins = 100_000_000
 )
 
 // Settings represents the configurable preferences for OpenIDEA Discord Rich Presence.
 type Settings struct {
 	Enabled               bool   `json:"enabled"`
 	ApplicationID         string `json:"application_id"`
+	IDELogo               string `json:"ide_logo"` // "new", "legacy"
 	ApplicationTheme      string `json:"application_theme"`
 	LanguageTheme         string `json:"language_theme"`
 	Theme                 string `json:"theme"` // Backward compatibility fallback
@@ -66,6 +72,7 @@ func DefaultSettings() Settings {
 	return Settings{
 		Enabled:               true,
 		ApplicationID:         DefaultApplicationID,
+		IDELogo:               DefaultIDELogo,
 		ApplicationTheme:      DefaultAppTheme,
 		LanguageTheme:         DefaultLangTheme,
 		Theme:                 DefaultAppTheme,
@@ -109,6 +116,8 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		Enabled                    *bool  `json:"enabled"`
 		ApplicationID              string `json:"application_id"`
 		ApplicationIDCamel         string `json:"applicationId"`
+		IDELogo                    string `json:"ide_logo"`
+		IDELogoCamel               string `json:"ideLogo"`
 		ApplicationTheme           string `json:"application_theme"`
 		ApplicationThemeCamel      string `json:"applicationTheme"`
 		LanguageTheme              string `json:"language_theme"`
@@ -187,6 +196,12 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		s.ApplicationID = raw.ApplicationID
 	} else if raw.ApplicationIDCamel != "" {
 		s.ApplicationID = raw.ApplicationIDCamel
+	}
+
+	if raw.IDELogo != "" {
+		s.IDELogo = raw.IDELogo
+	} else if raw.IDELogoCamel != "" {
+		s.IDELogo = raw.IDELogoCamel
 	}
 
 	if raw.ApplicationTheme != "" {
@@ -504,6 +519,14 @@ func (s *Settings) NormalizePresets() {
 		s.ProjectTimeMode = "none"
 	}
 
+	// IDELogo ("new" / "legacy", default "new")
+	switch strings.ToLower(strings.TrimSpace(s.IDELogo)) {
+	case "legacy":
+		s.IDELogo = "legacy"
+	default:
+		s.IDELogo = DefaultIDELogo
+	}
+
 	// ApplicationTheme & LanguageTheme
 	if s.ApplicationTheme != "" {
 		s.ApplicationTheme = strings.ToLower(strings.ReplaceAll(s.ApplicationTheme, " ", "_"))
@@ -551,11 +574,16 @@ func (s Settings) ParsedDebounce() time.Duration {
 
 // ParsedIdleTimeout returns the idle duration threshold.
 // Returns 0 when IdleTimeoutMins <= 0 ("0: never"), disabling idle transitions.
+// Very large values are capped at MaxTimeoutMins to prevent int64 duration overflow.
 func (s Settings) ParsedIdleTimeout() time.Duration {
 	if s.IdleTimeoutMins <= 0 {
 		return 0
 	}
-	return time.Duration(s.IdleTimeoutMins) * time.Minute
+	mins := s.IdleTimeoutMins
+	if mins > MaxTimeoutMins {
+		mins = MaxTimeoutMins
+	}
+	return time.Duration(mins) * time.Minute
 }
 
 // IdleDetectionEnabled reports whether AFK / idle detection is effectively active.
@@ -565,11 +593,16 @@ func (s Settings) IdleDetectionEnabled() bool {
 }
 
 // ParsedSessionTimeout returns the duration of inactivity after which a new session is started.
+// Very large values are capped at MaxTimeoutMins to prevent int64 duration overflow.
 func (s Settings) ParsedSessionTimeout() time.Duration {
 	if s.SessionTimeoutMins <= 0 {
 		return 30 * time.Minute
 	}
-	return time.Duration(s.SessionTimeoutMins) * time.Minute
+	mins := s.SessionTimeoutMins
+	if mins > MaxTimeoutMins {
+		mins = MaxTimeoutMins
+	}
+	return time.Duration(mins) * time.Minute
 }
 
 // SettingsGetter retrieves a JSON-encoded setting string for key.
@@ -693,6 +726,9 @@ func LoadFromGetterWithBase(get SettingsGetter, base Settings) Settings {
 
 	if val, ok := get("timeMode"); ok {
 		decodeString(val, &s.TimeMode)
+	}
+	if val, ok := get("ideLogo"); ok {
+		decodeString(val, &s.IDELogo)
 	}
 	if val, ok := get("applicationTheme"); ok {
 		decodeString(val, &s.ApplicationTheme)

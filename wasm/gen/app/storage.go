@@ -79,28 +79,62 @@ func (s *StorageManager) Delete(key string) error {
 	return nil
 }
 
-// GetSessionStartWithGap retrieves or resets the active session start timestamp in Unix epoch seconds.
-// If elapsed time since lastActivity exceeds gapSeconds (e.g. 30 minutes, or after machine sleep/reboot),
-// a new session start timestamp is initialized and persisted.
-func (s *StorageManager) GetSessionStartWithGap(gapSeconds int64) int64 {
-	now := time.Now().Unix()
+// projectSessionStartKey returns a namespaced storage key for the given project's
+// session start timestamp. Constant 58-byte length ("discord-rpc.session-start." + 32 hex),
+// comfortably within OpenIDEA's 128-byte key limit.
+func projectSessionStartKey(projectRoot string) string {
+	if projectRoot == "" {
+		return StorageKeySessionStart
+	}
+	sum := sha256.Sum256([]byte(projectRoot))
+	return "discord-rpc.session-start." + hex.EncodeToString(sum[:16])
+}
+
+// GetProjectSessionStartWithGap retrieves or initializes the session start timestamp
+// (Unix epoch seconds) scoped to projectRoot.
+//   - If elapsed time since lastActivity meets or exceeds gapSeconds, a fresh start is stored.
+//   - If no valid start exists for projectRoot (new project, closed via project-closed, or
+//     corrupt/future value), a fresh start is initialized without inheriting another project's
+//     or legacy global timestamp.
+//   - Purges the legacy global StorageKeySessionStart key once a project-scoped key is written.
+func (s *StorageManager) GetProjectSessionStartWithGap(projectRoot string, gapSeconds int64, now time.Time) int64 {
+	nowUnix := now.Unix()
 	if gapSeconds <= 0 {
 		gapSeconds = 30 * 60 // 30 minutes default
 	}
-	lastActivity := s.GetLastActivity()
-	if lastActivity > 0 && (now-lastActivity) >= gapSeconds {
-		_ = s.SetString(StorageKeySessionStart, strconv.FormatInt(now, 10))
-		return now
+	key := projectSessionStartKey(projectRoot)
+
+	purgeLegacy := func() {
+		if projectRoot != "" && s.GetString(StorageKeySessionStart) != "" {
+			_ = s.Delete(StorageKeySessionStart)
+		}
 	}
 
-	raw := s.GetString(StorageKeySessionStart)
+	lastActivity := s.GetLastActivity()
+	if lastActivity > 0 && (nowUnix-lastActivity) >= gapSeconds {
+		_ = s.SetString(key, strconv.FormatInt(nowUnix, 10))
+		purgeLegacy()
+		return nowUnix
+	}
+
+	raw := s.GetString(key)
 	if raw != "" {
-		if val, err := strconv.ParseInt(raw, 10, 64); err == nil && val > 0 {
+		// Reject corrupt, non-positive, or implausibly future-dated timestamps (>60s ahead).
+		if val, err := strconv.ParseInt(raw, 10, 64); err == nil && val > 0 && val <= nowUnix+60 {
 			return val
 		}
 	}
-	_ = s.SetString(StorageKeySessionStart, strconv.FormatInt(now, 10))
-	return now
+
+	_ = s.SetString(key, strconv.FormatInt(nowUnix, 10))
+	purgeLegacy()
+	return nowUnix
+}
+
+// GetSessionStartWithGap retrieves or resets the global active session start timestamp in Unix epoch seconds.
+// If elapsed time since lastActivity exceeds gapSeconds (e.g. 30 minutes, or after machine sleep/reboot),
+// a new session start timestamp is initialized and persisted.
+func (s *StorageManager) GetSessionStartWithGap(gapSeconds int64) int64 {
+	return s.GetProjectSessionStartWithGap("", gapSeconds, time.Now())
 }
 
 // GetSessionStart retrieves or initializes the active session start timestamp in Unix epoch seconds,
@@ -114,11 +148,37 @@ func (s *StorageManager) ResetSessionStart() int64 {
 	return s.ResetSessionStartAt(time.Now())
 }
 
-// ResetSessionStartAt forces a new session start timestamp at the given time.
+// ResetSessionStartAt forces a new global session start timestamp at the given time.
 func (s *StorageManager) ResetSessionStartAt(t time.Time) int64 {
+	return s.ResetProjectSessionStartAt("", t)
+}
+
+// ResetProjectSessionStartAt forces a new session start timestamp for projectRoot at the given time.
+func (s *StorageManager) ResetProjectSessionStartAt(projectRoot string, t time.Time) int64 {
 	now := t.Unix()
-	_ = s.SetString(StorageKeySessionStart, strconv.FormatInt(now, 10))
+	key := projectSessionStartKey(projectRoot)
+	_ = s.SetString(key, strconv.FormatInt(now, 10))
+	if projectRoot != "" && s.GetString(StorageKeySessionStart) != "" {
+		_ = s.Delete(StorageKeySessionStart)
+	}
 	return now
+}
+
+// ClearProjectSessionStart removes the persisted session start for projectRoot (e.g. on project-closed)
+// so reopening the project starts a fresh elapsed timer.
+func (s *StorageManager) ClearProjectSessionStart(projectRoot string) error {
+	var firstErr error
+	if projectRoot != "" {
+		if err := s.Delete(projectSessionStartKey(projectRoot)); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.GetString(StorageKeySessionStart) != "" {
+		if err := s.Delete(StorageKeySessionStart); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // GetLastActivity retrieves the epoch timestamp of the last recorded editor action.

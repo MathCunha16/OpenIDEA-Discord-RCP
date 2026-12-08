@@ -171,6 +171,7 @@ func (a *App) updateStatusUI() {
 
 func applyTemplateSettings(eng *template.Engine, cfg config.Settings) {
 	eng.SetThemes(cfg.ApplicationTheme, cfg.LanguageTheme)
+	eng.SetIDELogo(cfg.IDELogo)
 
 	def := config.DefaultSettings()
 
@@ -343,6 +344,25 @@ func (a *App) ReloadSettings(hasSettingsChanged bool, ctx *openidea_plugin_invoc
 	a.applySettings(cfg)
 }
 
+func (a *App) sessionGapSeconds() int64 {
+	gap := int64(a.settings.ParsedSessionTimeout().Seconds())
+	if a.settings.ResetOpenTimeOnReturn && a.settings.IdleDetectionEnabled() {
+		gap = int64(a.settings.ParsedIdleTimeout().Seconds())
+	}
+	return gap
+}
+
+// syncProjectSessionStart aligns the tracker's project start timestamp with
+// projectRoot's persisted per-project session start (starting fresh when the
+// project is new, was previously closed, or exceeded the session gap).
+func (a *App) syncProjectSessionStart(projectRoot string, now time.Time) {
+	if projectRoot == "" {
+		return
+	}
+	start := a.storage.GetProjectSessionStartWithGap(projectRoot, a.sessionGapSeconds(), now)
+	a.tracker.SetProjectStart(start)
+}
+
 // Activate handles OpenIDEA plugin activation, subscribing to IDE events and loading state.
 func (a *App) Activate(_ctx openidea_plugin_types.Context) witTypes.Result[witTypes.Unit, openidea_plugin_types.Error] {
 	// Subscribe to all editor and lifecycle events required for presence.
@@ -365,18 +385,18 @@ func (a *App) Activate(_ctx openidea_plugin_types.Context) witTypes.Result[witTy
 	a.needsHostReload = true
 	a.timerArmed = false
 
-	// Restore session state from persistent storage using the dynamic session gap.
-	// Reactivation after an idle reclaim must not reset the AFK clock, but hiatus
-	// exceeding session timeout (e.g. 30m or PC reboot) initializes a fresh session.
-	gap := int64(a.settings.ParsedSessionTimeout().Seconds())
-	if a.settings.ResetOpenTimeOnReturn && a.settings.IdleDetectionEnabled() {
-		gap = int64(a.settings.ParsedIdleTimeout().Seconds())
-	}
-	start := a.storage.GetSessionStartWithGap(gap)
+	// Restore per-project session state from persistent storage using the dynamic
+	// session gap. Reactivation after an idle reclaim must not reset the AFK clock,
+	// while a newly opened/reopened project or hiatus exceeding session timeout starts fresh.
+	now := a.now()
+	start := a.storage.GetProjectSessionStartWithGap(projectRoot, a.sessionGapSeconds(), now)
 	a.tracker.SetProjectStart(start)
+	if projectRoot != "" {
+		a.activeProjectRoot = projectRoot
+	}
 	a.tracker.SetLastActivity(a.storage.GetLastActivity())
 	if a.settings.IdleDetectionEnabled() {
-		a.tracker.CheckIdle(a.now())
+		a.tracker.CheckIdle(now)
 	} else {
 		a.tracker.SetIdle(false)
 	}
@@ -466,13 +486,16 @@ func (a *App) Run(id string, ctx *openidea_plugin_invocation.Invocation, _arg wi
 	}
 }
 
-// handleProjectClosed clears Discord presence and stops pending timers when
-// the project currently being displayed closes. Returns true if the closed
-// project owned the active presence.
+// handleProjectClosed clears the closed project's persisted session start,
+// and if it currently owns Discord presence, clears presence and stops timers.
+// Returns true if the closed project owned the active presence.
 func (a *App) handleProjectClosed(closedRoot string, clearFn func() error) bool {
 	if closedRoot == "" {
 		return false
 	}
+	// Always clear the closed project's persisted session start so reopening
+	// it (or restarting the IDE) starts a fresh elapsed timer from 00:00.
+	_ = a.storage.ClearProjectSessionStart(closedRoot)
 	if a.verifiedProjectRoot == closedRoot {
 		a.verifiedProjectRoot = ""
 	}
@@ -480,6 +503,7 @@ func (a *App) handleProjectClosed(closedRoot string, clearFn func() error) bool 
 		return false
 	}
 	a.activeProjectRoot = ""
+	a.tracker.ResetProjectAt(a.now())
 	a.cancelPresenceTimer()
 	if clearFn != nil {
 		_ = clearFn()
@@ -592,6 +616,14 @@ func (a *App) handleEventBatch(
 
 	now := a.now()
 
+	// Switching to a different project (or the first event after a project closed)
+	// must adopt that project's own session start BEFORE recording new activity
+	// advances lastActivity.
+	if projectRoot != "" && projectRoot != a.activeProjectRoot {
+		a.syncProjectSessionStart(projectRoot, now)
+		a.activeProjectRoot = projectRoot
+	}
+
 	// Fast path for pure settled caret-moved batches: avoid storage writes and
 	// redundant presence work while the user is actively typing/navigating, as
 	// long as we are not recovering from idle/disconnect and the timer is armed.
@@ -620,7 +652,7 @@ func (a *App) handleEventBatch(
 			}
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
 				eventFile = filePath
-				a.recordActivity(filePath)
+				a.recordActivityForProject(projectRoot, filePath)
 				recordedActivity = true
 			}
 
@@ -628,7 +660,7 @@ func (a *App) handleEventBatch(
 			filePath := ev.FileOpened()
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
 				eventFile = filePath
-				a.recordActivity(filePath)
+				a.recordActivityForProject(projectRoot, filePath)
 				recordedActivity = true
 			}
 
@@ -639,18 +671,18 @@ func (a *App) handleEventBatch(
 			// must not renew the idle activity clock.
 			filePath := ev.FileSaved()
 			if filePath != "" && !ide.IsIgnoredFile(filePath) {
-				a.recordActivity(filePath)
+				a.recordActivityForProject(projectRoot, filePath)
 				recordedActivity = true
 			}
 
 		case openidea_plugin_events.Event_VcsChanged:
-			a.recordActivity("")
+			a.recordActivityForProject(projectRoot, "")
 			recordedActivity = true
 		}
 	}
 
 	if hasCaretSettled && !recordedActivity {
-		a.recordActivity(caretFile)
+		a.recordActivityForProject(projectRoot, caretFile)
 		if eventFile == "" {
 			eventFile = caretFile
 		}
@@ -675,9 +707,15 @@ func (a *App) handleEventBatch(
 	a.syncPresenceTimer(now, projectRoot != "")
 }
 
-// recordActivity updates both in-memory and persisted activity clocks, checking
-// whether elapsed inactivity warrants resetting the session timer.
+// recordActivity updates both in-memory and persisted activity clocks for the
+// currently active project.
 func (a *App) recordActivity(filePath string) {
+	a.recordActivityForProject(a.activeProjectRoot, filePath)
+}
+
+// recordActivityForProject updates both in-memory and persisted activity clocks,
+// checking whether elapsed inactivity warrants resetting the project's session timer.
+func (a *App) recordActivityForProject(projectRoot, filePath string) {
 	now := a.now()
 	wasIdle := a.tracker.OnActivityAt(filePath, now)
 	lastAct := a.storage.GetLastActivity()
@@ -685,10 +723,10 @@ func (a *App) recordActivity(filePath string) {
 	gap := a.settings.ParsedSessionTimeout()
 	if a.settings.ResetOpenTimeOnReturn && a.settings.IdleDetectionEnabled() && wasIdle {
 		a.tracker.ResetProjectAt(now)
-		_ = a.storage.ResetSessionStartAt(now)
+		_ = a.storage.ResetProjectSessionStartAt(projectRoot, now)
 	} else if lastAct > 0 && now.Sub(time.Unix(lastAct, 0)) >= gap {
 		a.tracker.ResetProjectAt(now)
-		_ = a.storage.ResetSessionStartAt(now)
+		_ = a.storage.ResetProjectSessionStartAt(projectRoot, now)
 	}
 	a.storage.RecordActivityAt(now)
 }
@@ -872,6 +910,9 @@ func (a *App) UpdatePresence(eventFile string) error {
 	}
 
 	if projectRoot != "" {
+		if projectRoot != a.activeProjectRoot {
+			a.syncProjectSessionStart(projectRoot, a.now())
+		}
 		a.activeProjectRoot = projectRoot
 	}
 
