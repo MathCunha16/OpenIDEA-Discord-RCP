@@ -123,7 +123,7 @@ OpenIDEA reclaims an inactive plugin instance after 5 minutes without delivered 
 - **No unwanted 5-minute disconnects:** When AFK detection is disabled (`Detect Inactivity = false` or `Inactivity Timeout = 0`) or `Status When Inactive` is set to **Keep Current Status**, the plugin arms a lightweight 4-minute keepalive timer bound to the active project window so OpenIDEA keeps the IPC connection alive while you work.
 - **Exact custom AFK timeouts:** Whether your timeout is shorter than 5 minutes (e.g., 2 minutes) or longer (e.g., 15 minutes), the plugin steps cleanly within the 4-minute window and transitions to **Show Idling** or **Hide Presence** on the exact configured minute.
 - **No false AFK while editing a single file:** Settled `caret-moved` events (path and cursor coordinates only — zero file contents) refresh the activity clock (throttled to every 15 seconds while active) so typing or navigating inside one file never marks you AFK, and moving the caret recovers immediately upon return.
-- **Zero wasted resources when inactive:** Whenever presence is paused, disabled, hidden due to AFK (**Hide Presence**), or when the active project closes (`project-closed`), the plugin immediately cancels its timer (`events.cancel-schedule`), allowing OpenIDEA to reclaim the idle instance cleanly.
+- **Zero wasted resources when inactive:** Whenever presence is paused, disabled, hidden due to AFK (**Hide Presence**), or when the active project closes (`project-closed`), the plugin immediately cancels its timer (`events.cancel-schedule`), clears the closed project's persisted session start (so reopening starts fresh from `00:00` and separate projects never share elapsed time), and lets OpenIDEA reclaim the idle instance cleanly.
 - **Strict project-scoped privacy:** Timers are only scheduled from window-scoped events/commands (never from windowless `activate()`), so every timer tick carries the exact project context (`workspace_root`). Privacy Mode, sensitive-file redaction, and per-project isolation remain strictly enforced across multi-project switches and reactivations.
 
 ---
@@ -149,6 +149,7 @@ Access settings anytime in OpenIDEA under **Settings › Plugins › Discord Ric
   - `Reset Timer on Return` (`resetOpenTimeOnReturn`): Reset session timer upon returning from idle.
   - `Session Inactivity Timeout (Minutes)` (`sessionTimeoutMins`): Minutes of inactivity after which a new session timer starts (default: `30`).
 - **Appearance & Themes:**
+  - `OpenIDEA Logo` (`ideLogo`): Choose between the `New` official OpenIDEA logo (default) or the `Legacy` logo on Discord Rich Presence.
   - `IDE Badge Icon Theme` (`applicationTheme`): Theme for the OpenIDEA badge icon (`Material`, `Classic`, `Atom`, `Catppuccin Mocha`, `Catppuccin Latte`, `Flat`).
   - `File Language Icon Theme` (`languageTheme`): Theme for programming languages and file extensions.
 - **Privacy & Buttons:**

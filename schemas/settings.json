@@ -102,6 +102,17 @@
       "default": true,
       "group": "Presence Content"
     },
+    "ideLogo": {
+      "type": "string",
+      "title": "OpenIDEA Logo",
+      "description": "Choose between the new OpenIDEA logo or the legacy logo shown on Discord Rich Presence.",
+      "enum": [
+        "New",
+        "Legacy"
+      ],
+      "default": "New",
+      "group": "Appearance & Themes"
+    },
     "applicationTheme": {
       "type": "string",
       "title": "IDE Badge Icon Theme",

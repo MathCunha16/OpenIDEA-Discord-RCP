@@ -39,7 +39,8 @@ type Context struct {
 
 // Engine formats details and state strings using dynamic template tokens and handles CDN asset resolution.
 type Engine struct {
-	cdn *CDNResolver
+	cdn        *CDNResolver
+	ideLogoKey string
 
 	Details     string
 	State       string
@@ -59,6 +60,7 @@ type Engine struct {
 func NewEngine(appTheme, langTheme string) *Engine {
 	return &Engine{
 		cdn:                  NewCDNResolver(appTheme, langTheme),
+		ideLogoKey:           "openidea_new",
 		Details:              DefaultFileDetails,
 		State:                DefaultFileState,
 		IdleDetails:          DefaultIdleDetails,
@@ -75,6 +77,23 @@ func NewEngine(appTheme, langTheme string) *Engine {
 // CDN returns the underlying CDNResolver.
 func (e *Engine) CDN() *CDNResolver {
 	return e.cdn
+}
+
+// SetIDELogo selects the OpenIDEA application logo ("new" -> "openidea_new", "legacy" -> "openidea_legacy").
+// Using a distinct filename ("openidea_new") avoids stale Discord media proxy caches for the previous "openidea.png" URL.
+func (e *Engine) SetIDELogo(style string) {
+	if strings.EqualFold(strings.TrimSpace(style), "legacy") {
+		e.ideLogoKey = "openidea_legacy"
+		return
+	}
+	e.ideLogoKey = "openidea_new"
+}
+
+func (e *Engine) appIconKey() string {
+	if e.ideLogoKey == "" {
+		return "openidea_new"
+	}
+	return e.ideLogoKey
 }
 
 // SetThemes updates the underlying CDN icon themes.
@@ -156,7 +175,8 @@ func (e *Engine) Render(ev *ide.EditorEvent, isIdle bool) RenderResult {
 	var smallImageURL, smallImageText string
 
 	// Small image is always the IDE identity
-	smallImageURL = e.cdn.ApplicationIconURL("openidea")
+	appIconURL := e.cdn.ApplicationIconURL(e.appIconKey())
+	smallImageURL = appIconURL
 	smallImageText = fmt.Sprintf("%s %s", ideName, ideVersion)
 
 	if isIdle {
@@ -175,7 +195,7 @@ func (e *Engine) Render(ev *ide.EditorEvent, isIdle bool) RenderResult {
 			stateTpl := e.IdleState
 			rawState = e.formatTemplate(stateTpl, ctx)
 		}
-		largeImageURL = e.cdn.ApplicationIconURL("openidea")
+		largeImageURL = appIconURL
 		largeImageText = "Idling"
 	} else if ev.File != "" {
 		// Active file rendering
@@ -191,7 +211,7 @@ func (e *Engine) Render(ev *ide.EditorEvent, isIdle bool) RenderResult {
 				stateTpl = e.FileState
 			}
 			rawState = e.formatTemplate(stateTpl, ctx)
-			largeImageURL = e.cdn.ApplicationIconURL("openidea")
+			largeImageURL = appIconURL
 			largeImageText = ideName
 		} else {
 			detailsTpl := e.Details
@@ -231,7 +251,7 @@ func (e *Engine) Render(ev *ide.EditorEvent, isIdle bool) RenderResult {
 			largeImageText = projectName
 		}
 
-		largeImageURL = e.cdn.ApplicationIconURL("openidea")
+		largeImageURL = appIconURL
 	}
 
 	finalDetails := ""

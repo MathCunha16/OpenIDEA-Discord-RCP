@@ -3,12 +3,12 @@
 
 id = "cunha.discord-rpc"
 name = "Discord Rich Presence"
-version = "0.5.0"
+version = "0.5.1"
 description = "Discord Rich Presence for OpenIDEA. Displays your active file, project, Git branch, and session timer directly on your Discord profile with 250+ language icons and 6 themes. Features Privacy Mode, sensitive file filtering, accurate AFK & keepalive timers, and reactive status bar presence toggling. Runs 100% natively in WebAssembly with zero external daemons or setup."
 homepage = "https://github.com/MathCunha16/OpenIDEA-Discord-Rcp"
 authors = ["Matheus Cunha <matheuscunhaprado@proton.me>"]
 license = "Apache-2.0"
-change-notes = "0.5.0 — Accurate AFK & 5-minute idle reclaim fix via OpenIDEA API 1.21 (events.schedule): keeps active Discord presence alive when AFK detection is disabled or set to Keep Current Status; fires custom short/long inactivity timeouts on the exact configured minute; tracks settled cursor activity (coordinates only, never file contents) to prevent false AFK while typing; clears presence immediately on project close; fixes idleTimeoutMins=0 ('never') and Keep Current Status timestamps. Requires OpenIDEA 0.1.58 (API ^1.21)."
+change-notes = "0.5.1 — New official OpenIDEA logo by default with a Legacy logo option (ideLogo setting); per-project session timers that reset cleanly on project-closed (fixing stale multi-hour elapsed times when switching projects or restarting the IDE) and timeout overflow guards; includes all 0.5.0 API 1.21 self-scheduled AFK/keepalive timers and settled caret tracking. Requires OpenIDEA 0.1.58 (API ^1.21)."
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.21"
